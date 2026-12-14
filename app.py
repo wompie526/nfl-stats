@@ -33,11 +33,12 @@ if not seasons:
     st.stop()
 
 
-# ---------------- Data loading (cached) ----------------
-@st.cache_data(show_spinner="Loading player stats...")
+# ---------------- Data loading
+@st.cache_data
 def load_stats(seasons):
     df = nfl.load_player_stats(list(seasons)).to_pandas()
     return df[(df["season_type"] == "REG") & df["opponent_team"].notna()].copy()
 
-
-@st.cache_data(show_spinner="Loading play-by-play (first load is slow)...
+@st.cache_data
+def load_team_summary(seasons):   
+    pbp = nfl.load_pbp(list(seasons)).to_pandas(), needs 4 spaces of indentation. 
