@@ -111,4 +111,197 @@ except Exception as e:
     st.stop()
 
 if not events:
-    st.info("No events with
+    st.info("No events with odds returned right now.")
+    st.stop()
+
+labels = []
+for ev in events:
+    labels.append(team_name(ev, "away") + " @ " + team_name(ev, "home"))
+pick = st.selectbox("Game", range(len(events)), format_func=lambda i: labels[i])
+ev = events[pick]
+
+status = ev.get("status") or {}
+if status.get("live"):
+    state = "LIVE"
+elif status.get("completed") or status.get("finalized"):
+    state = "Final"
+else:
+    state = "Not started"
+home = (ev.get("teams", {}).get("home") or {}).get("score")
+away = (ev.get("teams", {}).get("away") or {}).get("score")
+msg = "Status: " + state
+if home is not None and away is not None:
+    msg = msg + " | Score: " + str(away) + " - " + str(home)
+st.caption(msg)
+
+players = ev.get("players", {})
+game_results = (ev.get("results") or {}).get("game") or {}
+all_odds = ev.get("odds", {})
+
+rows = []
+for oid, o in all_odds.items():
+    if o.get("betTypeID") != "ou" or o.get("sideID") != "over":
+        continue
+    if o.get("periodID") != "game":
+        continue
+    ent = o.get("statEntityID")
+    if ent in ("all", "home", "away", None):
+        continue
+    pid = o.get("playerID") or ent
+    pname = players.get(pid, {}).get("name") or str(pid)
+    line = o.get("bookOverUnder") or o.get("fairOverUnder")
+
+    under = all_odds.get(oid.replace("-over", "-under")) or {}
+    over_books = o.get("byBookmaker") or {}
+    under_books = under.get("byBookmaker") or {}
+    probs = []
+    books = {}
+    for book, b in over_books.items():
+        books[book] = b.get("overUnder")
+        po = to_prob(b.get("odds"))
+        pu = to_prob((under_books.get(book) or {}).get("odds"))
+        if po is not None and pu is not None:
+            probs.append(po / (po + pu))
+    mkt = None
+    if probs:
+        mkt = round(100.0 * sum(probs) / len(probs))
+
+    live = (game_results.get(ent) or {}).get(o.get("statID"))
+    rows.append({
+        "Player": pname,
+        "Stat": o.get("statID"),
+        "Line": line,
+        "pkey": norm(pname),
+        "Live": live,
+        "Mkt over %": mkt,
+        "books": books,
+    })
+
+if not rows:
+    st.warning("No player props found for this game yet.")
+    st.stop()
+
+alldf = pd.DataFrame(rows)
+stats = get_stats()
+
+recent = stats.sort_values(["season", "week"])
+cur_team = recent.groupby("pkey")["team"].last()
+cur_pos = recent.groupby("pkey")["position"].last()
+
+counts = alldf["pkey"].map(cur_team).dropna().value_counts()
+two = list(counts.index[:2])
+
+
+def opp_of(key):
+    team = cur_team.get(key)
+    if len(two) == 2 and team in two:
+        return two[1] if team == two[0] else two[0]
+    return None
+
+
+all_stats = list(alldf["Stat"].dropna().unique())
+mapped = sorted([s for s in all_stats if s in STAT_MAP])
+other = sorted([s for s in all_stats if s not in STAT_MAP])
+stat_sel = st.selectbox("Stat", mapped + other)
+
+df = alldf[alldf["Stat"] == stat_sel].copy().reset_index(drop=True)
+col = STAT_MAP.get(stat_sel)
+if col and col not in stats.columns:
+    col = None
+
+latest = stats["season"].max()
+ranks = {}
+if col:
+    d = stats[stats["season"] == latest]
+    for pos in ["QB", "RB", "WR", "TE"]:
+        dp = d[d["position"] == pos]
+        per_game = dp.groupby(["week", "opponent_team"])[col].sum()
+        al = per_game.groupby("opponent_team").mean()
+        rk = al.rank(ascending=False, method="min")
+        ranks[pos] = (al, rk)
+
+out = []
+for _, r in df.iterrows():
+    key = r["pkey"]
+    opp = opp_of(key)
+    rec = {
+        "Player": r["Player"],
+        "Opp": opp,
+        "Line": r["Line"],
+        "Live": r["Live"],
+        "Mkt over %": r["Mkt over %"],
+    }
+    line = to_num(r["Line"])
+    live_val = to_num(r["Live"])
+
+    if live_val is not None and line is not None and line > 0:
+        rec["Live % of line"] = round(100.0 * live_val / line)
+
+    if col and line is not None:
+        g = stats[stats["pkey"] == key]
+        g = g.sort_values(["season", "week"])
+        l10 = g.tail(10)
+        if len(l10) > 0:
+            rec["Avg L5"] = round(g.tail(5)[col].mean(), 1)
+            rec["Avg L10"] = round(l10[col].mean(), 1)
+            rec["Over % L10"] = pct((l10[col] > line).sum(), len(l10))
+        cur = g[g["season"] == latest]
+        if len(cur) > 0:
+            rec["Over % season"] = pct((cur[col] > line).sum(), len(cur))
+        if opp:
+            vs = g[g["opponent_team"] == opp]
+            if len(vs) > 0:
+                rec["Games vs Opp"] = len(vs)
+                rec["Avg vs Opp"] = round(vs[col].mean(), 1)
+                rec["Over % vs Opp"] = pct((vs[col] > line).sum(), len(vs))
+        pos = cur_pos.get(key)
+        if opp and pos in ranks and opp in ranks[pos][0].index:
+            al, rk = ranks[pos]
+            rec["Def rank vs pos"] = (
+                str(int(rk[opp])) + " of " + str(len(rk))
+                + " (" + str(round(al[opp], 1)) + "/g)"
+            )
+    out.append(rec)
+
+order = [
+    "Player", "Opp", "Line", "Live", "Live % of line", "Mkt over %",
+    "Over % L10", "Over % vs Opp", "Over % season", "Avg L5", "Avg L10",
+    "Games vs Opp", "Avg vs Opp", "Def rank vs pos",
+]
+res = pd.DataFrame(out).reindex(columns=order)
+books = pd.DataFrame(list(df["books"]))
+final = pd.concat([res, books], axis=1)
+
+pct_cols = [
+    "Live % of line", "Mkt over %", "Over % L10",
+    "Over % vs Opp", "Over % season",
+]
+cfg = {}
+for c in pct_cols:
+    cfg[c] = st.column_config.NumberColumn(c, format="%.0f%%")
+
+st.dataframe(
+    final,
+    use_container_width=True,
+    hide_index=True,
+    column_config=cfg,
+)
+if not col:
+    st.caption("No history mapping for this stat yet.")
+else:
+    st.caption(
+        "Over % = share of games over the line. Mkt over % = books' "
+        "implied chance of the over, after removing the vig. "
+        "Live % of line = his current stat divided by the line. "
+        "Def rank vs pos: 1 = allows the most per game (softest)."
+    )
+
+with st.expander("Show raw data (for debugging)"):
+    sample = dict(list(all_odds.items())[:3])
+    res_sample = dict(list(game_results.items())[:3])
+    st.json({
+        "status": ev.get("status"),
+        "teams": ev.get("teams"),
+        "results_sample": res_sample,
+        "sample_odds": sample,
+    })
