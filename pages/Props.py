@@ -232,8 +232,9 @@ for _, r in df.iterrows():
         live_val = float(r["Live"])
     except Exception:
         live_val = None
-    if live_val is not None and line:
-        rec["Live % of line"] = round(100.0 * live_val / line)
+        if live_val is not None and live_val == live_val:
+        if line is not None and line > 0:
+            rec["Live % of line"] = round(100.0 * live_val / line)
 
     if col and line is not None:
         g = stats[stats["pkey"] == key]
