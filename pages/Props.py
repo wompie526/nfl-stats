@@ -34,6 +34,8 @@ STAT_MAP = {
 
 def norm(name):
     n = str(name).lower()
-    n = re.sub(r"[.'’]", "", n)
-    n = re.sub(r"\b(jr|sr|ii|iii|iv)\b", "", n)
-    return re.sub(r"\
+    for ch in [".", "'", "-", "\u2019"]:
+        n = n.replace(ch, "")
+    skip = ["jr", "sr", "ii", "iii", "iv"]
+    parts = [p for p in n.split() if p not in skip]
+    return " ".join(parts)
