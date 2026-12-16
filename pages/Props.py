@@ -154,17 +154,45 @@ for oid, o in all_odds.items():
     under = all_odds.get(oid.replace("-over", "-under")) or {}
     over_books = o.get("byBookmaker") or {}
     under_books = under.get("byBookmaker") or {}
+
+    book_lines = {}
+    for book, b in over_books.items():
+        book_lines[book] = to_num(b.get("overUnder"))
+    valid = [v for v in book_lines.values() if v is not None]
+    cons_line = None
+    if valid:
+        cons_line = max(set(valid), key=valid.count)
+        line = cons_line
+
     probs = []
+    best = None
+    best_p = None
     books = {}
     for book, b in over_books.items():
         books[book] = b.get("overUnder")
+        if book_lines.get(book) != cons_line:
+            continue
         po = to_prob(b.get("odds"))
+        if po is None:
+            continue
+        if best_p is None or po < best_p:
+            best_p = po
+            best = book + " " + str(b.get("odds"))
         pu = to_prob((under_books.get(book) or {}).get("odds"))
-        if po is not None and pu is not None:
+        if pu is not None:
             probs.append(po / (po + pu))
+
     mkt = None
+    spread = None
     if probs:
         mkt = round(100.0 * sum(probs) / len(probs))
+        if len(probs) > 1:
+            spread = round(100.0 * (max(probs) - min(probs)))
+
+    fp = to_prob(o.get("fairOdds"))
+    fair = None
+    if fp is not None:
+        fair = round(100.0 * fp)
 
     live = (game_results.get(ent) or {}).get(o.get("statID"))
     rows.append({
@@ -174,6 +202,9 @@ for oid, o in all_odds.items():
         "pkey": norm(pname),
         "Live": live,
         "Mkt over %": mkt,
+        "Fair over %": fair,
+        "Book spread": spread,
+        "Best over": best,
         "books": books,
     })
 
@@ -230,6 +261,9 @@ for _, r in df.iterrows():
         "Line": r["Line"],
         "Live": r["Live"],
         "Mkt over %": r["Mkt over %"],
+        "Fair over %": r["Fair over %"],
+        "Book spread": r["Book spread"],
+        "Best over": r["Best over"],
     }
     line = to_num(r["Line"])
     live_val = to_num(r["Live"])
@@ -264,7 +298,8 @@ for _, r in df.iterrows():
     out.append(rec)
 
 order = [
-    "Player", "Opp", "Line", "Live", "Live % of line", "Mkt over %",
+    "Player", "Opp", "Line", "Live", "Live % of line",
+    "Mkt over %", "Fair over %", "Book spread", "Best over",
     "Over % L10", "Over % vs Opp", "Over % season", "Avg L5", "Avg L10",
     "Games vs Opp", "Avg vs Opp", "Def rank vs pos",
 ]
@@ -273,12 +308,15 @@ books = pd.DataFrame(list(df["books"]))
 final = pd.concat([res, books], axis=1)
 
 pct_cols = [
-    "Live % of line", "Mkt over %", "Over % L10",
+    "Live % of line", "Mkt over %", "Fair over %", "Over % L10",
     "Over % vs Opp", "Over % season",
 ]
 cfg = {}
 for c in pct_cols:
     cfg[c] = st.column_config.NumberColumn(c, format="%.0f%%")
+cfg["Book spread"] = st.column_config.NumberColumn(
+    "Book spread", format="%.0f pts"
+)
 
 st.dataframe(
     final,
@@ -290,10 +328,11 @@ if not col:
     st.caption("No history mapping for this stat yet.")
 else:
     st.caption(
-        "Over % = share of games over the line. Mkt over % = books' "
-        "implied chance of the over, after removing the vig. "
-        "Live % of line = his current stat divided by the line. "
-        "Def rank vs pos: 1 = allows the most per game (softest)."
+        "Mkt over % = books' chance of the over at the most common line, "
+        "vig removed. Fair over % = the data provider's own fair-odds "
+        "estimate. Book spread = gap between the most and least bullish "
+        "book. Best over = best price at that line. Over % = share of "
+        "games over the line. Def rank vs pos: 1 = allows the most."
     )
 
 with st.expander("Show raw data (for debugging)"):
