@@ -30,6 +30,24 @@ DEFAULT_MARKETS = [
 COUNT_COLS = ["receptions", "passing_tds", "rushing_tds", "receiving_tds"]
 SCRIPT_PASS = ["passing_yards", "receiving_yards", "receptions"]
 
+# Realistic volatility floors so small samples don't create 80%+ certainties
+MIN_STD_DEV = {
+    "passing_yards": 48.0,
+    "rushing_yards": 20.0,
+    "receiving_yards": 22.0,
+    "receptions": 1.6,
+    "passing_tds": 0.85,
+}
+
+# Minimum starter/rotation volume to filter out boom/bust backups
+MIN_VOLUME = {
+    "passing_yards": 150.0,
+    "rushing_yards": 25.0,
+    "receiving_yards": 25.0,
+    "receptions": 2.5,
+    "passing_tds": 0.8,
+}
+
 TEAM_ABBR = {
     "Arizona Cardinals": "ARI", "Atlanta Falcons": "ATL",
     "Baltimore Ravens": "BAL", "Buffalo Bills": "BUF",
@@ -116,11 +134,11 @@ def kelly_stake(prob, price, bankroll, fraction, cap_pct):
 def script_mult(col, spread, total):
     implied_total = total / 2.0 - spread / 2.0
     factor = implied_total / 22.5
-    adj = 1.0 + (factor - 1.0) * 0.35
+    adj = 1.0 + (factor - 1.0) * 0.30
     if spread >= 6.5 and col in SCRIPT_PASS:
-        adj = adj * 1.04
+        adj = adj * 1.03
     elif spread <= -6.5 and col == "rushing_yards":
-        adj = adj * 1.04
+        adj = adj * 1.03
     return adj
 
 
@@ -188,12 +206,8 @@ def game_context(data, home_name):
                     totals.append(pt)
                 if mkt.get("key") == "spreads" and out.get("name") == home_name:
                     home_spreads.append(pt)
-    total = None
-    hs = None
-    if totals:
-        total = float(pd.Series(totals).median())
-    if home_spreads:
-        hs = float(pd.Series(home_spreads).median())
+    total = float(pd.Series(totals).median()) if totals else None
+    hs = float(pd.Series(home_spreads).median()) if home_spreads else None
     return total, hs
 
 
@@ -216,12 +230,12 @@ for col in sorted(set(MARKETS.values())):
     league = per.mean()
     if league and league > 0:
         for opp, v in per.items():
-            def_mult[(opp, col)] = 1.0 + (v / league - 1.0) * 0.5
+            def_mult[(opp, col)] = 1.0 + (v / league - 1.0) * 0.40
 
 with st.expander("Settings", expanded=False):
     a, b = st.columns(2)
     bankroll = a.number_input(
-        "Bankroll ($)", min_value=0.0, value=1000.0, step=100.0
+        "Bankroll ($)", min_value=0.0, value=100.0, step=50.0
     )
     kfrac = b.number_input(
         "Kelly fraction", min_value=0.05, max_value=1.0,
@@ -231,16 +245,23 @@ with st.expander("Settings", expanded=False):
     min_edge = c.number_input(
         "Minimum edge (%)", min_value=0.0, value=3.0, step=0.5
     )
-    last_n = int(d.number_input(
-        "Recent games used", min_value=3, max_value=17, value=8, step=1
-    ))
+    max_edge = d.number_input(
+        "Max edge sanity cap (%)", min_value=5.0, value=15.0, step=1.0
+    )
     e, f = st.columns(2)
     cap_pct = e.number_input(
         "Max bet (% of bankroll)", min_value=0.1, value=3.0, step=0.5
     )
-    min_games = int(f.number_input(
+    last_n = int(f.number_input(
+        "Recent games used", min_value=3, max_value=17, value=8, step=1
+    ))
+    g, h = st.columns(2)
+    min_games = int(g.number_input(
         "Minimum games of data", min_value=3, max_value=17, value=6, step=1
     ))
+    filter_backups = h.checkbox(
+        "Filter out low-volume backups", value=True
+    )
 
 try:
     events = get_events(KEY)
@@ -252,12 +273,11 @@ if not events:
     st.info("No upcoming games found.")
     st.stop()
 
-ev_labels = []
-for ev in events:
-    ev_labels.append(
-        ev["away_team"] + " @ " + ev["home_team"]
-        + " (" + str(ev.get("commence_time", ""))[:10] + ")"
-    )
+ev_labels = [
+    ev["away_team"] + " @ " + ev["home_team"]
+    + " (" + str(ev.get("commence_time", ""))[:10] + ")"
+    for ev in events
+]
 
 picked = st.multiselect(
     "Games to scan (each game costs credits)",
@@ -310,154 +330,10 @@ def build_model(pkey, col, h_abbr, a_abbr, total, hs):
         sp = None if hs is None else -hs
     else:
         return None
-    vals = g[col].dropna().tail(last_n)
-    if len(vals) < min_games:
+
+    all_vals = g[col].dropna()
+    recent_vals = all_vals.tail(last_n)
+    if len(recent_vals) < min_games:
         return None
-    mean = float(vals.mean())
-    std = float(vals.std())
-    if std != std or std <= 0:
-        std = max(mean * 0.35, 1.0)
-    dm = def_mult.get((opp, col), 1.0)
-    script = 1.0
-    if total is not None and sp is not None:
-        script = script_mult(col, sp, total)
-    adj = mean * dm * script
-    if adj <= 0:
-        return None
-    return {
-        "mean": mean, "std": std, "n": len(vals), "dm": dm,
-        "script": script, "adj": adj,
-    }
 
-
-def scan(data, ev):
-    rows = []
-    home = ev["home_team"]
-    away = ev["away_team"]
-    h_abbr = TEAM_ABBR.get(home)
-    a_abbr = TEAM_ABBR.get(away)
-    total, hs = game_context(data, home)
-    label = away + " @ " + home
-    models = {}
-    for bm in data.get("bookmakers", []):
-        book = bm.get("title") or bm.get("key")
-        for mkt in bm.get("markets", []):
-            col = MARKETS.get(mkt.get("key"))
-            if not col:
-                continue
-            by_player = {}
-            for out in mkt.get("outcomes", []):
-                who = out.get("description")
-                by_player.setdefault(who, {})[out.get("name")] = out
-            for pname, sides in by_player.items():
-                over = sides.get("Over")
-                under = sides.get("Under")
-                if not pname or not over or not under:
-                    continue
-                line = to_num(over.get("point"))
-                if line is None or line != to_num(under.get("point")):
-                    continue
-                pkey = norm(pname)
-                if (pkey, col) not in models:
-                    models[(pkey, col)] = build_model(
-                        pkey, col, h_abbr, a_abbr, total, hs
-                    )
-                m = models[(pkey, col)]
-                if m is None:
-                    continue
-                io = implied(over.get("price"))
-                iu = implied(under.get("price"))
-                if io is None or iu is None:
-                    continue
-                fair_o = io / (io + iu)
-                fair_u = iu / (io + iu)
-                if col in COUNT_COLS:
-                    prob_o = 1.0 - poisson_cdf(math.floor(line), m["adj"])
-                else:
-                    prob_o = 1.0 - norm_cdf(line, m["adj"], m["std"])
-                prob_u = 1.0 - prob_o
-                for sname, prob, fair, price in [
-                    ("Over", prob_o, fair_o, over.get("price")),
-                    ("Under", prob_u, fair_u, under.get("price")),
-                ]:
-                    edge = (prob - fair) * 100.0
-                    if edge < min_edge:
-                        continue
-                    stake, pct = kelly_stake(
-                        prob, price, bankroll, kfrac, cap_pct
-                    )
-                    rows.append({
-                        "Player": pname,
-                        "Game": label,
-                        "Stat": mkt.get("key"),
-                        "Side": sname,
-                        "Line": line,
-                        "Book": book,
-                        "Odds": price,
-                        "Model %": round(prob * 100.0, 1),
-                        "Fair %": round(fair * 100.0, 1),
-                        "Edge %": round(edge, 1),
-                        "Bet $": round(stake, 2),
-                        "Bet % bankroll": round(pct, 2),
-                        "Proj": round(m["adj"], 1),
-                        "Recent avg": round(m["mean"], 1),
-                        "Games": m["n"],
-                        "Def mult": round(m["dm"], 2),
-                        "Script": round(m["script"], 2),
-                    })
-    return rows, total, hs
-
-
-if not store:
-    st.info(
-        "Pick a game and tap Fetch odds. Fetched data stays on this page, "
-        "so changing the settings does not use more credits."
-    )
-    st.stop()
-
-all_rows = []
-diag = []
-remaining = None
-for ev_id, (data, info, ev) in store.items():
-    got, total, hs = scan(data, ev)
-    all_rows.extend(got)
-    remaining = info.get("remaining") or remaining
-    diag.append({
-        "Game": ev["away_team"] + " @ " + ev["home_team"],
-        "Total": total,
-        "Home spread": hs,
-        "Edges found": len(got),
-    })
-
-if remaining is not None:
-    st.caption("Credits remaining (as of the last fetch): " + str(remaining))
-
-if not all_rows:
-    st.info(
-        "No edges at or above " + str(min_edge) + "% in the games fetched. "
-        "That is a normal result, since most lines are close to fair."
-    )
-else:
-    df = pd.DataFrame(all_rows).sort_values("Edge %", ascending=False)
-    show_all = st.checkbox("Show every book (not just the best per prop)")
-    if not show_all:
-        df = df.drop_duplicates(subset=["Player", "Stat", "Side"])
-    cfg = {
-        "Model %": st.column_config.NumberColumn("Model %", format="%.1f%%"),
-        "Fair %": st.column_config.NumberColumn("Fair %", format="%.1f%%"),
-        "Edge %": st.column_config.NumberColumn("Edge %", format="%.1f%%"),
-        "Bet $": st.column_config.NumberColumn("Bet $", format="$%.2f"),
-    }
-    st.dataframe(
-        df, use_container_width=True, hide_index=True, column_config=cfg
-    )
-
-st.caption(
-    "Model % = chance of the side hitting, from his recent games adjusted "
-    "for the opposing defense and the game script (spread and total). "
-    "Fair % = the book's price with the vig removed. Edge = Model minus "
-    "Fair. Bet $ uses fractional Kelly, capped at your max."
-)
-
-with st.expander("Game script data found (for debugging)"):
-    st.dataframe(pd.DataFrame(diag), use_container_width=True, hide_index=True)
+    # Blend 60% recent form + 40% broader sample to reduce noise
