@@ -330,10 +330,178 @@ def build_model(pkey, col, h_abbr, a_abbr, total, hs):
         sp = None if hs is None else -hs
     else:
         return None
-
     all_vals = g[col].dropna()
     recent_vals = all_vals.tail(last_n)
     if len(recent_vals) < min_games:
         return None
 
     # Blend 60% recent form + 40% broader sample to reduce noise
+    broad_vals = all_vals.tail(max(last_n * 2, 16))
+    recent_mean = float(recent_vals.mean())
+    mean = 0.6 * recent_mean + 0.4 * float(broad_vals.mean())
+
+    if filter_backups and recent_mean < MIN_VOLUME.get(col, 0.0):
+        return None
+
+    std = float(broad_vals.std())
+    if std != std:
+        std = 0.0
+    std = max(std, MIN_STD_DEV.get(col, 1.0))
+    dm = def_mult.get((opp, col), 1.0)
+    script = 1.0
+    if total is not None and sp is not None:
+        script = script_mult(col, sp, total)
+    adj = mean * dm * script
+    if adj <= 0:
+        return None
+    return {
+        "mean": mean, "std": std, "n": len(recent_vals), "dm": dm,
+        "script": script, "adj": adj,
+    }
+
+
+def scan(data, ev):
+    rows = []
+    hidden = 0
+    home = ev["home_team"]
+    away = ev["away_team"]
+    h_abbr = TEAM_ABBR.get(home)
+    a_abbr = TEAM_ABBR.get(away)
+    total, hs = game_context(data, home)
+    label = away + " @ " + home
+    models = {}
+    for bm in data.get("bookmakers", []):
+        book = bm.get("title") or bm.get("key")
+        for mkt in bm.get("markets", []):
+            col = MARKETS.get(mkt.get("key"))
+            if not col:
+                continue
+            by_player = {}
+            for out in mkt.get("outcomes", []):
+                who = out.get("description")
+                by_player.setdefault(who, {})[out.get("name")] = out
+            for pname, sides in by_player.items():
+                over = sides.get("Over")
+                under = sides.get("Under")
+                if not pname or not over or not under:
+                    continue
+                line = to_num(over.get("point"))
+                if line is None or line != to_num(under.get("point")):
+                    continue
+                pkey = norm(pname)
+                if (pkey, col) not in models:
+                    models[(pkey, col)] = build_model(
+                        pkey, col, h_abbr, a_abbr, total, hs
+                    )
+                m = models[(pkey, col)]
+                if m is None:
+                    continue
+                io = implied(over.get("price"))
+                iu = implied(under.get("price"))
+                if io is None or iu is None:
+                    continue
+                fair_o = io / (io + iu)
+                fair_u = iu / (io + iu)
+                if col in COUNT_COLS:
+                    prob_o = 1.0 - poisson_cdf(math.floor(line), m["adj"])
+                else:
+                    prob_o = 1.0 - norm_cdf(line, m["adj"], m["std"])
+                prob_u = 1.0 - prob_o
+                for sname, prob, fair, price in [
+                    ("Over", prob_o, fair_o, over.get("price")),
+                    ("Under", prob_u, fair_u, under.get("price")),
+                ]:
+                    edge = (prob - fair) * 100.0
+                    if edge < min_edge:
+                        continue
+                    if edge > max_edge:
+                        hidden += 1
+                        continue
+                    stake, pct = kelly_stake(
+                        prob, price, bankroll, kfrac, cap_pct
+                    )
+                    rows.append({
+                        "Player": pname,
+                        "Game": label,
+                        "Stat": mkt.get("key"),
+                        "Side": sname,
+                        "Line": line,
+                        "Book": book,
+                        "Odds": price,
+                        "Model %": round(prob * 100.0, 1),
+                        "Fair %": round(fair * 100.0, 1),
+                        "Edge %": round(edge, 1),
+                        "Bet $": round(stake, 2),
+                        "Bet % bankroll": round(pct, 2),
+                        "Proj": round(m["adj"], 1),
+                        "Blended avg": round(m["mean"], 1),
+                        "Games": m["n"],
+                        "Def mult": round(m["dm"], 2),
+                        "Script": round(m["script"], 2),
+                    })
+    return rows, total, hs, hidden
+
+
+if not store:
+    st.info(
+        "Pick a game and tap Fetch odds. Fetched data stays on this page, "
+        "so changing the settings does not use more credits."
+    )
+    st.stop()
+
+all_rows = []
+diag = []
+remaining = None
+hidden_total = 0
+for ev_id, (data, info, ev) in store.items():
+    got, total, hs, hid = scan(data, ev)
+    all_rows.extend(got)
+    hidden_total += hid
+    remaining = info.get("remaining") or remaining
+    diag.append({
+        "Game": ev["away_team"] + " @ " + ev["home_team"],
+        "Total": total,
+        "Home spread": hs,
+        "Edges found": len(got),
+    })
+
+if remaining is not None:
+    st.caption("Credits remaining (as of the last fetch): " + str(remaining))
+
+if hidden_total:
+    st.caption(
+        str(hidden_total) + " prop side(s) were hidden because the edge was "
+        "above your " + str(max_edge) + "% sanity cap. Edges that large "
+        "usually mean the model is off, not the book."
+    )
+
+if not all_rows:
+    st.info(
+        "No edges at or above " + str(min_edge) + "% in the games fetched. "
+        "That is a normal result, since most lines are close to fair."
+    )
+else:
+    df = pd.DataFrame(all_rows).sort_values("Edge %", ascending=False)
+    show_all = st.checkbox("Show every book (not just the best per prop)")
+    if not show_all:
+        df = df.drop_duplicates(subset=["Player", "Stat", "Side"])
+    cfg = {
+        "Model %": st.column_config.NumberColumn("Model %", format="%.1f%%"),
+        "Fair %": st.column_config.NumberColumn("Fair %", format="%.1f%%"),
+        "Edge %": st.column_config.NumberColumn("Edge %", format="%.1f%%"),
+        "Bet $": st.column_config.NumberColumn("Bet $", format="$%.2f"),
+    }
+    st.dataframe(
+        df, use_container_width=True, hide_index=True, column_config=cfg
+    )
+
+st.caption(
+    "Model % = chance of the side hitting. The projection blends 60% "
+    "recent form with 40% of a longer sample, then adjusts for the "
+    "opposing defense and the game script (spread and total). "
+    "Fair % = the book's price with the vig removed. Edge = Model minus "
+    "Fair. Bet $ uses fractional Kelly, capped at your max."
+)
+
+with st.expander("Game script data found (for debugging)"):
+    st.dataframe(pd.DataFrame(diag), use_container_width=True, hide_index=True)
