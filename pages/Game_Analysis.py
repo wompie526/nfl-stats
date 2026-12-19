@@ -12,6 +12,47 @@ PTS = "fantasy_points_ppr"
 FLIP = ["Sack rate", "Turnover rate"]
 
 
+ALT = {
+    "LA": ["LA", "LAR"], "LV": ["LV", "OAK", "LVR"],
+    "JAX": ["JAX", "JAC"], "WAS": ["WAS", "WSH"],
+    "ARI": ["ARI", "ARZ"], "BAL": ["BAL", "BLT"],
+    "CLE": ["CLE", "CLV"], "HOU": ["HOU", "HST"],
+}
+STATUS_RANK = {"out": 0, "doubtful": 1, "questionable": 2}
+
+
+def norm(name):
+    n = str(name).lower()
+    for ch in [".", "'", "-", "\u2019"]:
+        n = n.replace(ch, "")
+    skip = ["jr", "sr", "ii", "iii", "iv"]
+    parts = [p for p in n.split() if p not in skip]
+    return " ".join(parts)
+
+
+def clean(x):
+    if x is None or x != x:
+        return ""
+    return str(x).strip()
+
+
+def short_practice(txt):
+    t = clean(txt).lower()
+    if not t:
+        return ""
+    if "did not" in t:
+        return "DNP"
+    if "limited" in t:
+        return "Limited"
+    if "full" in t:
+        return "Full"
+    return clean(txt)
+
+
+def team_codes(team):
+    return ALT.get(team, [team])
+
+
 def ordn(n):
     n = int(n)
     if 10 <= n % 100 <= 20:
@@ -46,7 +87,24 @@ def get_stats():
         df["pname"] = df["player_display_name"]
     else:
         df["pname"] = df["player_name"]
+    df["nkey"] = df["pname"].map(norm)
     return df
+
+
+@st.cache_data(ttl=900)
+def get_injuries(season):
+    try:
+        return nfl.load_injuries([season]).to_pandas()
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=900)
+def get_rosters(season):
+    try:
+        return nfl.load_rosters_weekly([season]).to_pandas()
+    except Exception:
+        return None
 
 
 def summarize(p, col):
@@ -186,17 +244,56 @@ st.caption(
 )
 
 
-def key_players(team, pos):
+inj = get_injuries(latest)
+rost = get_rosters(latest)
+weeks = []
+if inj is not None and len(inj) > 0 and "week" in inj.columns:
+    weeks = sorted([int(w) for w in inj["week"].dropna().unique()], reverse=True)
+inj_week = None
+if weeks:
+    inj_week = st.selectbox("Injury report week", weeks, index=0)
+
+ppg = stats[stats["season"] == latest].groupby("nkey")[PTS].mean()
+
+status_map = {}
+if inj_week is not None:
+    d0 = inj[inj["week"] == inj_week]
+    if "season_type" in d0.columns:
+        d0 = d0[d0["season_type"] == "REG"]
+    for _, r0 in d0.iterrows():
+        txt = clean(r0.get("report_status"))
+        if txt:
+            status_map[norm(r0.get("full_name"))] = txt
+
+
+def top_players(team, pos):
     s = stats[stats["season"] == latest]
     s = s[(s["team"] == team) & (s["position"] == pos)]
     if n_games:
         s = recent_weeks(s, "team", n_games)
     g = s.groupby("pname")[PTS].agg(["mean", "count"])
     g = g[g["count"] >= 2].sort_values("mean", ascending=False).head(2)
+    return [(name, float(row["mean"])) for name, row in g.iterrows()]
+
+
+def key_players(team, pos):
     parts = []
-    for name, row in g.iterrows():
-        parts.append(name + " (" + str(round(row["mean"], 1)) + ")")
+    for name, mean in top_players(team, pos):
+        txt = name + " (" + str(round(mean, 1)) + ")"
+        flag = status_map.get(norm(name))
+        if flag:
+            txt = txt + " [" + flag.upper() + "]"
+        parts.append(txt)
     return ", ".join(parts)
+
+
+def key_flag(team, pos):
+    notes = []
+    for name, mean in top_players(team, pos):
+        flag = status_map.get(norm(name))
+        if flag and flag.lower() in STATUS_RANK:
+            notes.append(name + " is listed " + flag.upper())
+    return "; ".join(notes)
 
 
 def matchup_table(oteam, dteam):
@@ -282,6 +379,7 @@ def pos_rows(oteam, dteam):
             "d_pts": d_pts, "d_rk": int(d_r), "score": sc,
             "verdict": verdict, "n_d": n_d,
             "oteam": oteam, "dteam": dteam,
+            "note": key_flag(oteam, pos),
         })
     return rows
 
@@ -295,11 +393,14 @@ def allows_text(rank, n_d):
 
 
 def pos_line(r):
-    return (
+    txt = (
         r["oteam"] + " " + r["pos"] + " (ranks " + ordn(r["o_rk"])
         + " in points per game) vs " + r["dteam"] + ", which "
         + allows_text(r["d_rk"], r["n_d"]) + " to the position"
     )
+    if r.get("note"):
+        txt = txt + " - note: " + r["note"]
+    return txt
 
 
 def pos_story(rows):
@@ -328,6 +429,83 @@ def pos_df(rows):
     return pd.DataFrame(out)
 
 
+def injury_df(team):
+    if inj_week is None:
+        return pd.DataFrame()
+    d = inj[inj["week"] == inj_week]
+    if "season_type" in d.columns:
+        d = d[d["season_type"] == "REG"]
+    d = d[d["team"].isin(team_codes(team))]
+    rows = []
+    for _, r in d.iterrows():
+        rs = clean(r.get("report_status"))
+        ps = short_practice(r.get("practice_status"))
+        if not rs and ps in ("", "Full"):
+            continue
+        nm = clean(r.get("full_name"))
+        inj_txt = clean(r.get("report_primary_injury"))
+        if not inj_txt:
+            inj_txt = clean(r.get("practice_primary_injury"))
+        pts = ppg.get(norm(nm))
+        rows.append({
+            "Player": nm,
+            "Pos": clean(r.get("position")),
+            "Game status": rs,
+            "Practice": ps,
+            "Injury": inj_txt,
+            "PPR pts/g": None if pts is None else round(float(pts), 1),
+            "_rank": STATUS_RANK.get(rs.lower(), 3),
+        })
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    df["_pts"] = df["PPR pts/g"].fillna(-1)
+    df = df.sort_values(["_rank", "_pts"], ascending=[True, False])
+    return df.drop(columns=["_rank", "_pts"])
+
+
+def roster_list(team, code):
+    if rost is None or inj_week is None or "status" not in rost.columns:
+        return None
+    r = rost
+    if "week" in r.columns:
+        r = r[r["week"] == inj_week]
+    r = r[r["team"].isin(team_codes(team))]
+    if r.empty:
+        return None
+    r = r[r["status"] == code]
+    rows = []
+    for _, x in r.iterrows():
+        nm = clean(x.get("full_name"))
+        pts = ppg.get(norm(nm))
+        rows.append({
+            "Player": nm,
+            "Pos": clean(x.get("position")),
+            "PPR pts/g": None if pts is None else round(float(pts), 1),
+        })
+    df = pd.DataFrame(rows)
+    if len(df) > 0:
+        df["_p"] = df["PPR pts/g"].fillna(-1)
+        df = df.sort_values("_p", ascending=False).drop(columns=["_p"])
+    return df
+
+
+def injury_watch(team):
+    df = injury_df(team)
+    if df.empty:
+        return []
+    df = df[df["Pos"].isin(POS)]
+    df = df[df["Game status"].str.lower().isin(list(STATUS_RANK.keys()))]
+    df = df[df["PPR pts/g"].fillna(0) >= 5]
+    out = []
+    for _, r in df.head(4).iterrows():
+        out.append(
+            r["Player"] + " (" + r["Pos"] + ", " + r["Game status"]
+            + ", " + str(r["PPR pts/g"]) + " pts/g)"
+        )
+    return out
+
+
 story_a, gap_a = offense_story(away, home)
 story_h, gap_h = offense_story(home, away)
 rows_a = pos_rows(away, home)
@@ -349,6 +527,14 @@ for r in sorted(allrows, key=lambda x: x["score"])[:2]:
     if r["score"] <= 0.45:
         st.markdown("- Tough: " + pos_line(r))
 
+if inj_week is not None:
+    for tm in [away, home]:
+        watch = injury_watch(tm)
+        if watch:
+            st.markdown(
+                "- Injury watch, " + tm + ": " + "; ".join(watch)
+            )
+
 st.subheader(away + " offense vs " + home + " defense")
 st.markdown(story_a)
 st.dataframe(
@@ -365,9 +551,48 @@ st.dataframe(
 st.markdown("**Position matchups.** " + pos_story(rows_h))
 st.dataframe(pos_df(rows_h), use_container_width=True, hide_index=True)
 
+st.subheader("Injuries and inactives")
+if inj_week is None:
+    st.info("No injury report data is available yet for this season.")
+else:
+    st.caption(
+        "Week " + str(inj_week) + " official injury reports (via nflverse). "
+        "Game status is the team's final designation. Inactives are the "
+        "players listed as inactive on the weekly roster, which may not "
+        "be posted until close to kickoff."
+    )
+    tabs = st.tabs([away, home])
+    for tab, tm in zip(tabs, [away, home]):
+        with tab:
+            idf = injury_df(tm)
+            st.markdown("**Injury report**")
+            if idf.empty:
+                st.write("No injury report entries found for " + tm + ".")
+            else:
+                st.dataframe(idf, use_container_width=True, hide_index=True)
+            st.markdown("**Game-day inactives**")
+            ina = roster_list(tm, "INA")
+            if ina is None:
+                st.caption("Not posted yet for this week.")
+            elif ina.empty:
+                st.caption("No inactive players listed.")
+            else:
+                st.dataframe(ina, use_container_width=True, hide_index=True)
+            with st.expander("Injured reserve"):
+                res_df = roster_list(tm, "RES")
+                if res_df is None:
+                    st.caption("Roster data not available for this week.")
+                elif res_df.empty:
+                    st.caption("No players on injured reserve.")
+                else:
+                    st.dataframe(
+                        res_df, use_container_width=True, hide_index=True
+                    )
+
 st.caption(
-    "This is a stats-only read. It does not know about injuries, weather, "
-    "or recent roster moves, and a few games make for small samples. "
+    "This is mostly a stats read. Injury flags come from official reports "
+    "and can change before kickoff, so confirm game-day inactives. It does "
+    "not know about weather, and a few games make for small samples. "
     "Matchup score blends how well the offense produces at a position "
     "with how many points the defense allows to it."
 )
