@@ -14,8 +14,9 @@ API = "https://api.sportsgameodds.com/v2/events"
 PICKS_FILE = "picks.csv"
 COLS = [
     "id", "added", "game", "player", "pkey", "stat", "col", "line",
-    "side", "opp", "season", "prior", "mkt_over",
+    "side", "opp", "season", "prior", "mkt_over", "ref",
 ]
+EDGE_LOG = "nfl_ev_log.csv"
 
 STAT_MAP = {
     "passing_yards": "passing_yards",
@@ -108,12 +109,30 @@ def get_stats():
 
 
 def load_picks():
+    df = pd.DataFrame(columns=COLS)
     if os.path.exists(PICKS_FILE):
         try:
-            return pd.read_csv(PICKS_FILE, dtype=str).fillna("")
+            df = pd.read_csv(PICKS_FILE, dtype=str).fillna("")
+        except Exception:
+            df = pd.DataFrame(columns=COLS)
+    for c in COLS:
+        if c not in df.columns:
+            df[c] = ""
+    return df[COLS]
+
+
+def clv_map():
+    """Closing line value from the Edge Finder log, keyed by bet id."""
+    out = {}
+    if os.path.exists(EDGE_LOG):
+        try:
+            d = pd.read_csv(EDGE_LOG, dtype=str).fillna("")
+            for _, r in d.iterrows():
+                if r.get("clv_pct", "") != "":
+                    out[r["bet_id"]] = r["clv_pct"]
         except Exception:
             pass
-    return pd.DataFrame(columns=COLS)
+    return out
 
 
 def save_picks(df):
@@ -295,6 +314,7 @@ with tab_add:
                         "season": str(latest),
                         "prior": str(prior),
                         "mkt_over": mkt,
+                        "ref": "",
                     }
                     picks = load_picks()
                     same = picks[
@@ -326,6 +346,7 @@ with tab_res:
         st.info("No picks yet. Add some in the first tab.")
     else:
         out = []
+        clvs = clv_map()
         for _, r in picks.iterrows():
             val, result = grade(r)
             m = to_num(r["mkt_over"])
@@ -342,6 +363,8 @@ with tab_res:
                 "Actual": val,
                 "Result": result,
                 "Mkt % for pick": mside,
+                "Source": "Edge Finder" if r["ref"] else "Manual",
+                "CLV %": to_num(clvs.get(r["ref"])) if r["ref"] else None,
                 "id": r["id"],
             })
         res = pd.DataFrame(out)
@@ -352,7 +375,7 @@ with tab_res:
         pushes = int((res["Result"] == "Push").sum())
         pending = int((res["Result"] == "Pending").sum())
 
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Record W-L-P", str(wins) + "-" + str(losses) + "-" + str(pushes))
         if wins + losses > 0:
             c2.metric("Win %", str(round(100.0 * wins / (wins + losses))) + "%")
@@ -360,6 +383,11 @@ with tab_res:
             c2.metric("Win %", "-")
         c3.metric("Pending", pending)
         c4.metric("Total picks", len(res))
+        clv_vals = res["CLV %"].dropna()
+        if len(clv_vals) > 0:
+            c5.metric("Avg CLV", str(round(float(clv_vals.mean()), 2)) + "%")
+        else:
+            c5.metric("Avg CLV", "-")
 
         known = decided[decided["Mkt % for pick"].notna()]
         if len(known) > 0:
@@ -373,12 +401,15 @@ with tab_res:
 
         show = [
             "Added", "Player", "Stat", "Pick", "Opp", "Actual",
-            "Result", "Mkt % for pick",
+            "Result", "Mkt % for pick", "CLV %", "Source",
         ]
         cfg = {
             "Mkt % for pick": st.column_config.NumberColumn(
                 "Mkt % for pick", format="%.0f%%"
-            )
+            ),
+            "CLV %": st.column_config.NumberColumn(
+                "CLV %", format="%.1f%%"
+            ),
         }
         st.dataframe(
             res[show],
