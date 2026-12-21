@@ -855,10 +855,21 @@ with tab_scan:
                         build_view(df, multi), use_container_width=True,
                         hide_index=True,
                     )
-                if st.button("Log these plays to the CLV tracker"):
-                    total = append_log(df.to_dict("records"))
+                                if st.button("Log these plays (CLV tracker and My Picks)"):
+                    recs = df.to_dict("records")
+                    total = append_log(recs)
+                    try:
+                        from picks_sync import sync_edge_plays
+
+                        added = sync_edge_plays(
+                            recs, get_stats(), profiles, TEAM_ABBR_MAP
+                        )
+                        extra = " Added " + str(added) + " new pick(s) to My Picks."
+                    except Exception as err:
+                        extra = " My Picks sync failed: " + str(err)
                     st.success(
-                        "Logged. The tracker now holds " + str(total) + " rows."
+                        "Logged. The tracker now holds " + str(total)
+                        + " rows." + extra
                     )
 
 with tab_clv:
