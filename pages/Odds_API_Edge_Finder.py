@@ -406,6 +406,8 @@ def scan_event(data, ev, profiles, defm, cfg, books_ok, use_sharp):
             )
             if res is None:
                 continue
+            if cfg["require_sharp"] and res["sharp_prob"] is None:
+                continue
             if cfg["hide_big"] and res["edge_pct"] > cfg["edge_cap"] * 100:
                 hidden += 1
                 continue
@@ -420,7 +422,7 @@ def scan_event(data, ev, profiles, defm, cfg, books_ok, use_sharp):
                 "side": side,
                 "point": point,
                 "pick": side + " " + str(point),
-                "def_mult": str(round(mult, 2)) + "x",
+                "def_mult": "%.2fx" % mult,
                 "best_book": BOOK_DISPLAY_MAP.get(best_book, best_book),
                 "odds": int(best_price),
                 "closing_sharp_prob": "",
@@ -428,6 +430,104 @@ def scan_event(data, ev, profiles, defm, cfg, books_ok, use_sharp):
                 **res,
             })
     return plays, hidden
+
+
+MARKET_SHORT = {
+    "player_pass_yds": "pass yds",
+    "player_rush_yds": "rush yds",
+    "player_reception_yds": "rec yds",
+    "player_receptions": "receptions",
+    "player_pass_tds": "pass TDs",
+}
+
+
+def signal_text(r):
+    a = str(r["alert"])
+    if a.startswith("ALERT"):
+        return a
+    if a == "No sharp line":
+        return "Model only (no sharp line)"
+    if r["source"] == "Sharp devig":
+        return "Sharp only"
+    return "Agree: " + str(r["source"])
+
+
+def fmt_odds(o):
+    o = int(o)
+    return ("+" if o > 0 else "") + str(o)
+
+
+def pct1(x):
+    if x is None or x != x:
+        return "-"
+    return str(round(float(x), 1))
+
+
+def build_view(df, multi_game):
+    rows = []
+    for _, r in df.iterrows():
+        row = {}
+        row["Signal"] = signal_text(r)
+        row["Play"] = (
+            r["player"] + ": " + r["pick"] + " "
+            + MARKET_SHORT.get(r["market"], r["market"])
+        )
+        if multi_game:
+            row["Game"] = r["matchup"]
+        row["Book"] = r["best_book"] + " " + fmt_odds(r["odds"])
+        row["True vs book %"] = (
+            pct1(r["true_prob"]) + " vs " + pct1(r["book_implied"])
+        )
+        row["Model / Sharp %"] = (
+            pct1(r["model_prob"]) + " / " + pct1(r["sharp_prob"])
+        )
+        row["EV %"] = r["ev_pct"]
+        row["Bet $"] = r["stake"]
+        row["Def"] = r["def_mult"]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def finalize_plays(plays, cfg):
+    df = pd.DataFrame(plays)
+    notes = []
+    if df.empty:
+        return df, notes
+    df = df.sort_values("ev_pct", ascending=False)
+    if cfg["best_only"]:
+        before = len(df)
+        df = df.drop_duplicates(
+            subset=["event_id", "player", "market"], keep="first"
+        )
+        dropped = before - len(df)
+        if dropped:
+            notes.append(
+                str(dropped) + " overlapping line(s) removed (kept the best "
+                "line per player and market)."
+            )
+    limit = cfg["bankroll"] * cfg["exposure_pct"]
+    if cfg["stake_mode"] == "Flat stake":
+        keep_n = int(limit // cfg["flat_stake"])
+        left = len(df) - keep_n
+        df = df.head(max(keep_n, 0)).copy()
+        df["stake"] = cfg["flat_stake"]
+        if left > 0:
+            notes.append(
+                str(left) + " more +EV play(s) not shown because your "
+                "exposure cap only allows " + str(max(keep_n, 0))
+                + " flat bet(s)."
+            )
+    else:
+        total = float(df["stake"].sum())
+        if total > limit and total > 0:
+            scale = limit / total
+            df = df.copy()
+            df["stake"] = (df["stake"] * scale * 100).apply(math.floor) / 100.0
+            notes.append(
+                "Kelly stakes were scaled down to " + str(round(scale * 100))
+                + "% so the total stays within your exposure cap."
+            )
+    return df, notes
 
 
 def read_log():
@@ -501,7 +601,7 @@ with st.expander("Settings", expanded=False):
         "Bankroll ($)", min_value=10.0, value=100.0, step=50.0
     )
     kelly_fraction = b.number_input(
-        "Kelly fraction", min_value=0.05, max_value=1.0,
+        "Kelly fraction (Kelly mode only)", min_value=0.05, max_value=1.0,
         value=0.25, step=0.05
     )
     c, d = st.columns(2)
@@ -513,12 +613,31 @@ with st.expander("Settings", expanded=False):
     )
     e, f = st.columns(2)
     max_bet = e.number_input(
-        "Max bet (% of bankroll)", min_value=0.1, value=3.0, step=0.5
+        "Max single bet, Kelly mode (% of bankroll)", min_value=0.1,
+        value=3.0, step=0.5
     )
     hours = int(f.number_input(
         "Kickoff window (hours)", min_value=1, max_value=168,
         value=48, step=6
     ))
+    stake_mode = st.selectbox(
+        "Stake method", ["Flat stake", "Kelly (capped)"], index=0
+    )
+    g1, g2 = st.columns(2)
+    flat_stake = g1.number_input(
+        "Flat stake ($)", min_value=1.0, value=5.0, step=1.0
+    )
+    exposure_pct = g2.number_input(
+        "Max total exposure (% of bankroll)", min_value=1.0,
+        value=20.0, step=5.0
+    )
+    require_sharp = st.checkbox(
+        "Require a sharp line (hide Model-only plays)", value=False
+    )
+    best_only = st.checkbox(
+        "Keep only the best line per player and market", value=True
+    )
+    show_all_cols = st.checkbox("Show all columns", value=False)
     model_weight = st.slider("Projection model weight (%)", 0, 100, 60) / 100.0
     alert_gap = st.slider("Disagreement alert (%)", 2, 20, 8) / 100.0
     use_opp = st.checkbox("Opponent defense adjustment", value=True)
@@ -556,7 +675,17 @@ cfg = {
     "use_opp": use_opp,
     "filter_backups": filter_backups,
     "hide_big": hide_big,
+    "require_sharp": require_sharp,
+    "best_only": best_only,
+    "stake_mode": stake_mode,
+    "flat_stake": flat_stake,
+    "exposure_pct": exposure_pct / 100.0,
 }
+if require_sharp and not use_sharp:
+    st.warning(
+        "Turn on the Pinnacle option in Settings, or no plays can show "
+        "while Require a sharp line is on."
+    )
 regions_final = list(regions)
 if use_sharp and "eu" not in regions_final:
     regions_final.append("eu")
@@ -645,11 +774,20 @@ with tab_scan:
                     "above your cap. Edges that large usually mean the model "
                     "is off, not the book."
                 )
-            if not all_plays:
+            df, notes = finalize_plays(all_plays, cfg) if all_plays else (
+                pd.DataFrame(), []
+            )
+            for note in notes:
+                st.caption(note)
+            if df.empty and all_plays:
+                st.info(
+                    "Plays were found, but your exposure cap leaves no room "
+                    "for even one bet. Raise the exposure % or the bankroll "
+                    "in Settings."
+                )
+            elif df.empty:
                 st.info("No +EV props met your thresholds across your books.")
             else:
-                df = pd.DataFrame(all_plays)
-                df = df.sort_values("ev_pct", ascending=False)
                 only_alerts = st.checkbox("Show disagreement alerts only")
                 if only_alerts:
                     df = df[df["alert"].str.contains("ALERT")]
@@ -657,19 +795,71 @@ with tab_scan:
                 m1.metric("+EV plays", len(df))
                 if len(df) > 0:
                     m2.metric("Top EV", "+" + str(df["ev_pct"].max()) + "%")
-                    m3.metric("Total stake", "$" + str(round(df["stake"].sum(), 2)))
-                show_cols = [
-                    "alert", "matchup", "player", "market", "pick",
-                    "def_mult", "best_book", "odds", "true_prob",
-                    "model_prob", "sharp_prob", "edge_pct", "ev_pct",
-                    "stake", "source",
-                ]
-                st.dataframe(
-                    df[show_cols], use_container_width=True, hide_index=True
-                )
+                    m3.metric(
+                        "Total stake",
+                        "$" + str(round(df["stake"].sum(), 2))
+                        + " of $" + str(round(bankroll * cfg["exposure_pct"], 2)),
+                    )
+                with st.expander("How to read the alerts and columns"):
+                    st.markdown(
+                        "**Signal column**\n"
+                        "- **ALERT x% gap (Model higher / Sharp higher):** "
+                        "my projection and Pinnacle's price disagree by at "
+                        "least your alert setting. Pinnacle is usually the "
+                        "sharper of the two, so a gap more often means the "
+                        "model is missing something (an injury, a changed "
+                        "role, the game plan) than that Pinnacle is wrong. "
+                        "Check the player's status before trusting it. "
+                        "'Model higher' means the model thinks your pick is "
+                        "more likely than Pinnacle does.\n"
+                        "- **Agree: Blended 60/40:** the model and Pinnacle "
+                        "are within your alert setting, and the true chance "
+                        "is a 60/40 mix of the two. These are the most "
+                        "reliable rows.\n"
+                        "- **Model only (no sharp line):** Pinnacle has no "
+                        "line at this number, so the chance comes from the "
+                        "model alone. These are the least reliable rows. "
+                        "Tick 'Require a sharp line' to hide them.\n"
+                        "- **Sharp only:** no projection exists for the "
+                        "player, so the chance comes from Pinnacle alone.\n\n"
+                        "**Other columns**\n"
+                        "- **True vs book %:** the estimated true chance of "
+                        "your pick, next to the break-even chance built into "
+                        "the book's price. The gap between them is the edge.\n"
+                        "- **Model / Sharp %:** the model's chance and "
+                        "Pinnacle's chance with the vig removed.\n"
+                        "- **EV %:** expected profit per $1 bet if the true "
+                        "chance is right. A 10% EV on a $5 bet is about 50 "
+                        "cents on average, and it is only as good as the "
+                        "estimate behind it.\n"
+                        "- **Bet $:** your stake under the chosen stake "
+                        "method, after the exposure cap.\n"
+                        "- **Def:** the opponent defense multiplier. 1.10x "
+                        "means they allow about 10% more than average to that "
+                        "position, and below 1.00x means a tougher defense."
+                    )
+                if show_all_cols:
+                    show_cols = [
+                        "alert", "matchup", "player", "market", "pick",
+                        "def_mult", "best_book", "odds", "true_prob",
+                        "model_prob", "sharp_prob", "edge_pct", "ev_pct",
+                        "stake", "source",
+                    ]
+                    st.dataframe(
+                        df[show_cols], use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    multi = df["matchup"].nunique() > 1
+                    st.dataframe(
+                        build_view(df, multi), use_container_width=True,
+                        hide_index=True,
+                    )
                 if st.button("Log these plays to the CLV tracker"):
                     total = append_log(df.to_dict("records"))
-                    st.success("Logged. The tracker now holds " + str(total) + " rows.")
+                    st.success(
+                        "Logged. The tracker now holds " + str(total) + " rows."
+                    )
 
 with tab_clv:
     st.subheader("Closing line value (CLV)")
