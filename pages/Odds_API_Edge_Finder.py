@@ -855,7 +855,7 @@ with tab_scan:
                         build_view(df, multi), use_container_width=True,
                         hide_index=True,
                     )
-                                if st.button("Log these plays (CLV tracker and My Picks)"):
+                if st.button("Log these plays (CLV tracker and My Picks)"):
                     recs = df.to_dict("records")
                     total = append_log(recs)
                     try:
